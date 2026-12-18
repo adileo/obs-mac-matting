@@ -1,0 +1,117 @@
+// obs-mac-matting — GPU compositing for the RVM matte.
+// Copyright (C) 2026 adileo — GPL-2.0 (see LICENSE)
+
+uniform float4x4 ViewProj;
+uniform texture2d image;      // full-resolution camera frame (the one the matte was computed on)
+uniform texture2d alpha_tex;  // matte at inference resolution (R8), upsampled bilinearly here
+uniform texture2d blur_tex;   // blurred camera frame (blur mode only)
+
+uniform float  gain;          // manual brightness
+uniform float  gamma;         // manual gamma (<1 brightens)
+uniform float3 auto_gain;     // auto light match, per channel RGB (identity when off)
+uniform float2 texel;         // 1/size of the texture being blurred
+uniform float  spread;        // blur tap spacing in texels
+
+sampler_state def_sampler {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertInOut {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut vert_in)
+{
+	VertInOut vert_out;
+	vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv  = vert_in.uv;
+	return vert_out;
+}
+
+float3 manual_grade(float3 c)
+{
+	return saturate(pow(max(c, float3(0.0, 0.0, 0.0)), float3(gamma, gamma, gamma)) * gain);
+}
+
+// Transparent: subject with straight alpha; auto light match applied to the subject only.
+float4 PSTransparent(VertInOut vert_in) : TARGET
+{
+	float3 c = image.Sample(def_sampler, vert_in.uv).rgb;
+	float a  = alpha_tex.Sample(def_sampler, vert_in.uv).r;
+	c = saturate(manual_grade(c) * auto_gain);
+	return float4(c, a);
+}
+
+// Blur: sharp subject over its own blurred background, opaque.
+float4 PSBlurComposite(VertInOut vert_in) : TARGET
+{
+	float3 fg = manual_grade(image.Sample(def_sampler, vert_in.uv).rgb);
+	float3 bg = manual_grade(blur_tex.Sample(def_sampler, vert_in.uv).rgb);
+	float a   = alpha_tex.Sample(def_sampler, vert_in.uv).r;
+	return float4(lerp(bg, fg, a), 1.0);
+}
+
+// 9-tap separable gaussian, taps spaced by `spread` texels.
+float4 blur9(float2 uv, float2 dir)
+{
+	float2 d = dir * texel * spread;
+	float4 acc = image.Sample(def_sampler, uv) * 0.2270270;
+	acc += image.Sample(def_sampler, uv + d * 1.0) * 0.1945946;
+	acc += image.Sample(def_sampler, uv - d * 1.0) * 0.1945946;
+	acc += image.Sample(def_sampler, uv + d * 2.0) * 0.1216216;
+	acc += image.Sample(def_sampler, uv - d * 2.0) * 0.1216216;
+	acc += image.Sample(def_sampler, uv + d * 3.0) * 0.0540541;
+	acc += image.Sample(def_sampler, uv - d * 3.0) * 0.0540541;
+	acc += image.Sample(def_sampler, uv + d * 4.0) * 0.0162162;
+	acc += image.Sample(def_sampler, uv - d * 4.0) * 0.0162162;
+	return acc;
+}
+
+float4 PSBlurH(VertInOut vert_in) : TARGET
+{
+	return blur9(vert_in.uv, float2(1.0, 0.0));
+}
+
+float4 PSBlurV(VertInOut vert_in) : TARGET
+{
+	return blur9(vert_in.uv, float2(0.0, 1.0));
+}
+
+technique Transparent
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSTransparent(vert_in);
+	}
+}
+
+technique BlurComposite
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSBlurComposite(vert_in);
+	}
+}
+
+technique BlurH
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSBlurH(vert_in);
+	}
+}
+
+technique BlurV
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSBlurV(vert_in);
+	}
+}
