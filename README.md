@@ -45,11 +45,24 @@ nothing smears when you move. obs-ai-matting composites the same way.
 |---|---|---|---|
 | RVM ResNet50 | 720 px, 256 px internal | 28 | **30** |
 | RVM MobileNetV3 | 720 px, 256 px internal | **16** | 19 |
-| BGMv2 MobileNetV2 | 720×400 | **12** (measured live in OBS) | not supported |
+| BGMv2 MobileNetV2 | 720×400 | 12 | **15** (base on the Neural Engine + refiner on the CPU) |
 
-All of them run in real time. For RVM the Neural Engine is the default because it takes
-the load off the CPU. BGMv2 always runs on the CPU: its refinement step picks a different
-number of pixels on every frame, sometimes zero, and CoreML can't run that graph.
+All of them run in real time. The Neural Engine is the default because it takes the load
+off the CPU.
+
+**BGMv2 on the Neural Engine.** BGMv2's refinement step picks a different number of
+pixels on every frame, sometimes zero, and CoreML can't run that graph. The plugin
+therefore uses the official model split in two by `tools/split_bgm.py`:
+
+- the **base network** (the heavy, fixed-shape half) runs on the Neural Engine;
+- the small **refiner** runs on 4 CPU threads.
+
+The split is exact: same weights, same matte. Measured live in OBS at 720 px, 60 fps:
+OBS went from ~500% to **~225% CPU**.
+
+**No busy-waiting.** ONNX Runtime's CPU threads busy-wait between frames by default. The
+plugin turns that off (`session.intra_op.allow_spinning=0`). For the same BGMv2 work,
+that alone took CPU use from ~570% to ~380%, and inference got faster.
 
 ### Why RVM's "internal resolution" matters
 
@@ -109,8 +122,8 @@ the problem. As a bonus, RVM ResNet50 at 720 px went from 61 ms to 23 ms.
 - **Matte quality** (384 / 512 / 720 / 1280 / 1920) sets the matte resolution.
 - **Model resolution** (RVM only, 192 / 256 / 320 px) is the internal resolution
   explained above.
-- **Inference device** (RVM only): Neural Engine (default), GPU, or CPU. If CoreML can't
-  run the model, the plugin falls back to the CPU and logs it.
+- **Inference device**: Neural Engine (default), GPU, or CPU. For BGMv2 it applies to the
+  base network. If CoreML can't run the model, the plugin falls back to the CPU and logs it.
 - **Fast movement**: motion blur is the main enemy of any matting model. A faster camera
   shutter (1/100–1/125 s instead of 1/50) helps more than any setting.
 
@@ -178,7 +191,8 @@ loop. The algorithm is the one in obs-ai-matting.
   - **[Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting)** by Peter Lin
     et al. (GPL-3.0).
   - **[Background Matting V2](https://github.com/PeterL1n/BackgroundMattingV2)** by Lin,
-    Ryabtsev et al. (MIT).
+    Ryabtsev et al. (MIT, © University of Washington). The split version is published in
+    this repo's [`models-v1` release](https://github.com/adileo/obs-mac-matting/releases/tag/models-v1).
 - Inference: **[ONNX Runtime](https://onnxruntime.ai/)** (MIT), bundled. Its license is in
   `Contents/Resources/LICENSE-onnxruntime.txt`.
 

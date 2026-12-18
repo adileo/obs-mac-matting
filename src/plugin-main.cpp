@@ -50,7 +50,7 @@ enum { MODE_TRANSPARENT = 0, MODE_BLUR = 1 };
 enum { DEV_ANE = 0, DEV_GPU = 1, DEV_CPU = 2 };
 // values are stored in scene files: never renumber
 enum { MODEL_RESNET50 = 0, MODEL_MOBILENET = 1, MODEL_CUSTOM = 2, MODEL_BGM = 3 };
-enum { ENGINE_RVM = 0, ENGINE_BGM = 1 };
+enum { ENGINE_RVM = 0, ENGINE_BGM = 1, ENGINE_BGM_SPLIT = 2 };
 
 static constexpr int RING = 4;                 // full-res frame slots (see pick_slot)
 static constexpr int BG_W = 64, BG_H = 36;     // background sample size (auto light match)
@@ -58,6 +58,8 @@ static constexpr int BG_W = 64, BG_H = 36;     // background sample size (auto l
 struct model_info {
 	const char *file;
 	const char *url;
+	const char *file2 = nullptr;  // second part (BGMv2 refiner)
+	const char *url2 = nullptr;
 };
 static const model_info MODEL_FILES[3] = {
 	// Robust Video Matting (GPL-3.0), automatic
@@ -65,9 +67,13 @@ static const model_info MODEL_FILES[3] = {
 	 "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_resnet50_fp32.onnx"},
 	{"rvm_mobilenetv3_fp32.onnx",
 	 "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx"},
-	// Background Matting V2 (MIT), needs a photo of the empty scene
-	{"onnx_mobilenetv2_hd.onnx",
-	 "https://github.com/PeterL1n/BackgroundMattingV2/releases/download/v1.0.0/onnx_mobilenetv2_hd.onnx"},
+	// Background Matting V2 (MIT), needs a photo of the empty scene. The official
+	// onnx_mobilenetv2_hd.onnx split in two by tools/split_bgm.py: the base network runs on
+	// the Neural Engine, the data-dependent refiner on the CPU.
+	{"bgmv2_mobilenetv2_hd_base.onnx",
+	 "https://github.com/adileo/obs-mac-matting/releases/download/models-v1/bgmv2_mobilenetv2_hd_base.onnx",
+	 "bgmv2_mobilenetv2_hd_refine.onnx",
+	 "https://github.com/adileo/obs-mac-matting/releases/download/models-v1/bgmv2_mobilenetv2_hd_refine.onnx"},
 };
 
 static const model_info &model_file(int choice)
@@ -121,6 +127,11 @@ static std::string resolve_model_path(int choice, const char *custom)
 	if (choice == MODEL_RESNET50) {
 		std::string alt = models_dir() + "/rvm_resnet50.onnx";
 		if (file_exists(alt)) return alt;
+	}
+	// BGMv2: the unsplit official model still works (CPU only)
+	if (choice == MODEL_BGM) {
+		std::string full = models_dir() + "/onnx_mobilenetv2_hd.onnx";
+		if (file_exists(full) && !file_exists(models_dir() + "/" + m.file2)) return full;
 	}
 	return p;
 }
@@ -245,6 +256,7 @@ struct mm_filter {
 	int active_device = DEV_CPU;
 
 	int engine = ENGINE_RVM;
+	std::unique_ptr<Ort::Session> refine;  // BGMv2 refiner (split model), CPU
 	std::atomic<bool> session_ok{false};  // readable from the UI thread
 	uint8_t lut[256];
 	double lut_gain = -1, lut_gamma = -1;
@@ -309,7 +321,8 @@ static void reset_states(mm_filter *f, rvm_state &st)
 	st.w = st.h = st.ratio = 0;
 }
 
-static std::unique_ptr<Ort::Session> make_session(mm_filter *f, const std::string &model, int device, int &active)
+static std::unique_ptr<Ort::Session> make_session(mm_filter *f, const std::string &model, int device, int &active,
+						  int cpu_threads = 0)
 {
 	if (!f->env) f->env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_ERROR, "obs-mac-matting");
 
@@ -322,6 +335,10 @@ static std::unique_ptr<Ort::Session> make_session(mm_filter *f, const std::strin
 			o["RequireStaticInputShapes"] = "0";
 			o["ModelCacheDirectory"] = coreml_cache_dir(model, device);
 			so.AppendExecutionProvider("CoreML", o);
+			// the few nodes CoreML leaves to the CPU are tiny: no big thread pool, no busy-wait
+			so.SetIntraOpNumThreads(2);
+			so.SetInterOpNumThreads(1);
+			so.AddConfigEntry("session.intra_op.allow_spinning", "0");
 			uint64_t t0 = os_gettime_ns();
 			auto sess = std::make_unique<Ort::Session>(*f->env, model.c_str(), so);
 			active = device;
@@ -334,8 +351,11 @@ static std::unique_ptr<Ort::Session> make_session(mm_filter *f, const std::strin
 	try {
 		Ort::SessionOptions so;
 		unsigned int threads = std::thread::hardware_concurrency();
-		so.SetIntraOpNumThreads((int)std::clamp(threads / 2, 2u, 8u));
+		so.SetIntraOpNumThreads(cpu_threads > 0 ? cpu_threads : (int)std::clamp(threads / 2, 2u, 8u));
 		so.SetInterOpNumThreads(1);
+		// Without this the worker threads busy-wait between frames: measured ~570% vs
+		// ~380% CPU for the same BGMv2 work at 60 fps, and inference got faster too.
+		so.AddConfigEntry("session.intra_op.allow_spinning", "0");
 		auto sess = std::make_unique<Ort::Session>(*f->env, model.c_str(), so);
 		active = DEV_CPU;
 		mlog(LOG_INFO, "CPU session ready");
@@ -372,9 +392,27 @@ static void load_model(mm_filter *f, const std::string &model, int device)
 		reset_states(f, f->rvm);
 		// BGMv2 takes the empty-scene photo as a second input named "bgr"
 		f->engine = ENGINE_RVM;
-		for (size_t i = 0; i < f->session->GetInputCount(); i++) {
-			Ort::AllocatorWithDefaultOptions alloc;
+		f->refine.reset();
+		Ort::AllocatorWithDefaultOptions alloc;
+		for (size_t i = 0; i < f->session->GetInputCount(); i++)
 			if (std::string(f->session->GetInputNameAllocated(i, alloc).get()) == "bgr") f->engine = ENGINE_BGM;
+		bool has_pha = false;
+		for (size_t i = 0; i < f->session->GetOutputCount(); i++)
+			if (std::string(f->session->GetOutputNameAllocated(i, alloc).get()) == "pha") has_pha = true;
+		if (f->engine == ENGINE_BGM && !has_pha) {
+			// split BGMv2: this is the base network; the refiner sits next to it, on the CPU
+			std::string rp = model;
+			size_t at = rp.rfind("_base.onnx");
+			if (at != std::string::npos) rp.replace(at, 10, "_refine.onnx");
+			int dummy;
+			if (file_exists(rp)) f->refine = make_session(f, rp, DEV_CPU, dummy, 4);
+			if (!f->refine) {
+				mlog(LOG_WARNING, "BGMv2 refiner missing: %s", rp.c_str());
+				f->session.reset();
+				set_status(f, obs_module_text("Status.NoModel"));
+				return;
+			}
+			f->engine = ENGINE_BGM_SPLIT;
 		}
 		f->plate_fgen = 0;
 		f->plate_missing_reported = false;
@@ -539,7 +577,9 @@ static bool run_bgm(mm_filter *f, const job_t &j, result_t &r)
 	}
 	if (f->plate_missing_reported) {
 		f->plate_missing_reported = false;
-		set_status(f, std::string("CPU - BGMv2"));
+		set_status(f, f->engine == ENGINE_BGM_SPLIT
+				      ? std::string(device_name(f->active_device)) + " + CPU - BGMv2"
+				      : std::string("CPU - BGMv2"));
 	}
 	const int W = j.w, H = j.h;
 	const size_t plane = (size_t)W * H;
@@ -556,7 +596,20 @@ static bool run_bgm(mm_filter *f, const job_t &j, result_t &r)
 	bool ok = false;
 	std::vector<float> pha;
 	try {
-		auto outs = f->session->Run(Ort::RunOptions{nullptr}, in_names, ins, 2, out_names, 1);
+		std::vector<Ort::Value> outs;
+		if (f->engine == ENGINE_BGM_SPLIT) {
+			// base (Neural Engine / GPU) -> refiner (CPU), same names as in the original graph
+			const char *mid[4] = {"785", "800", "err_sm", "pha_sm"};
+			auto base = f->session->Run(Ort::RunOptions{nullptr}, in_names, ins, 2, mid, 4);
+			const char *rin[6] = {"src", "bgr", "785", "800", "err_sm", "pha_sm"};
+			std::vector<Ort::Value> rins;
+			rins.push_back(std::move(ins[0]));
+			rins.push_back(std::move(ins[1]));
+			for (auto &v : base) rins.push_back(std::move(v));
+			outs = f->refine->Run(Ort::RunOptions{nullptr}, rin, rins.data(), 6, out_names, 1);
+		} else {
+			outs = f->session->Run(Ort::RunOptions{nullptr}, in_names, ins, 2, out_names, 1);
+		}
 		auto shp = outs[0].GetTensorTypeAndShapeInfo().GetShape();
 		if ((int)shp[2] != H || (int)shp[3] != W) throw std::runtime_error("unexpected matte size");
 		const float *p = outs[0].GetTensorData<float>();
@@ -688,7 +741,7 @@ static void worker_loop(mm_filter *f)
 			result_t r;
 			uint64_t t0 = os_gettime_ns();
 			update_lut(f);
-			bool ok = f->engine == ENGINE_BGM ? run_bgm(f, j, r) : run_rvm(f, j, r);
+			bool ok = f->engine != ENGINE_RVM ? run_bgm(f, j, r) : run_rvm(f, j, r);
 			uint64_t dt = os_gettime_ns() - t0;
 			if (ok && r.alpha.empty()) {
 				publish_clear(f);  // BGMv2 waiting for the background photo
@@ -860,22 +913,29 @@ static void update_auto_gains(mm_filter *f)
 struct download_ctx {
 	obs_weak_source_t *weak;
 	mm_filter *f;
-	std::string url, dest;
+	std::vector<std::pair<std::string, std::string>> files;  // url, dest
 };
+
+static bool download_one(const std::string &url, const std::string &dest)
+{
+	std::string part = dest + ".part";
+	const char *argv[] = {"/usr/bin/curl", "-fsSL", "--retry", "3", "-o", part.c_str(), url.c_str(), nullptr};
+	pid_t pid = 0;
+	int status = -1;
+	mlog(LOG_INFO, "downloading %s", url.c_str());
+	if (posix_spawn(&pid, argv[0], nullptr, nullptr, (char *const *)argv, environ) == 0)
+		waitpid(pid, &status, 0);
+	bool ok = status == 0 && os_rename(part.c_str(), dest.c_str()) == 0;
+	if (!ok) os_unlink(part.c_str());
+	mlog(ok ? LOG_INFO : LOG_ERROR, "download %s: %s", ok ? "done" : "FAILED", dest.c_str());
+	return ok;
+}
 
 static void download_thread(download_ctx *ctx)
 {
-	std::string part = ctx->dest + ".part";
 	os_mkdirs(models_dir().c_str());
-	const char *argv[] = {"/usr/bin/curl", "-fsSL", "--retry", "3", "-o", part.c_str(), ctx->url.c_str(), nullptr};
-	pid_t pid = 0;
-	int status = -1;
-	mlog(LOG_INFO, "downloading %s", ctx->url.c_str());
-	if (posix_spawn(&pid, argv[0], nullptr, nullptr, (char *const *)argv, environ) == 0)
-		waitpid(pid, &status, 0);
-	bool ok = status == 0 && os_rename(part.c_str(), ctx->dest.c_str()) == 0;
-	if (!ok) os_unlink(part.c_str());
-	mlog(ok ? LOG_INFO : LOG_ERROR, "download %s: %s", ok ? "done" : "FAILED", ctx->dest.c_str());
+	bool ok = true;
+	for (auto &fl : ctx->files) ok = ok && download_one(fl.first, fl.second);
 
 	obs_source_t *src = obs_weak_source_get_source(ctx->weak);
 	if (src) {
@@ -897,8 +957,9 @@ static bool download_clicked(obs_properties_t *, obs_property_t *, void *data)
 	int choice = (int)obs_data_get_int(s, "model");
 	obs_data_release(s);
 	const model_info &m = model_file(choice);
-	auto *ctx = new download_ctx{obs_source_get_weak_source(f->context), f, m.url,
-				     models_dir() + "/" + m.file};
+	auto *ctx = new download_ctx{obs_source_get_weak_source(f->context), f, {}};
+	ctx->files.push_back({m.url, models_dir() + "/" + m.file});
+	if (m.file2) ctx->files.push_back({m.url2, models_dir() + "/" + m.file2});
 	set_status(f, obs_module_text("Status.Downloading"));
 	std::thread(download_thread, ctx).detach();
 	return false;
@@ -948,9 +1009,7 @@ static void mm_update(void *data, obs_data_t *s)
 	int choice = (int)obs_data_get_int(s, "model");
 	f->model_choice = choice;
 	int device = (int)obs_data_get_int(s, "device");
-	// BGMv2's refinement picks a different number of pixels every frame (sometimes zero):
-	// CoreML cannot run that graph, so it stays on the CPU.
-	if (choice == MODEL_BGM) device = DEV_CPU;
+	// (BGMv2: the device applies to the base network; the refiner always runs on the CPU)
 	{
 		std::lock_guard<std::mutex> lk(f->in_mtx);
 		bool appeared = !f->session_ok && file_exists(model);
@@ -1370,7 +1429,7 @@ static bool visibility_changed(obs_properties_t *props, obs_property_t *, obs_da
 	bool bgm = obs_data_get_int(s, "model") == MODEL_BGM;
 	obs_property_set_visible(obs_properties_get(props, "capture_bg"), bgm);
 
-	obs_property_set_visible(obs_properties_get(props, "device"), !bgm);
+
 	obs_property_set_visible(obs_properties_get(props, "coarse_size"), !bgm);
 	return true;
 }

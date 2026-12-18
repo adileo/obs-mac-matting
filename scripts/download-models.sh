@@ -6,12 +6,13 @@ set -euo pipefail
 DEST="$HOME/Library/Application Support/obs-mac-matting/models"
 url_for() {
   case "$1" in
+    bgmv2_*) echo "https://github.com/adileo/obs-mac-matting/releases/download/models-v1/$1" ;;
     onnx_*) echo "https://github.com/PeterL1n/BackgroundMattingV2/releases/download/v1.0.0/$1" ;;
     *) echo "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/$1" ;;
   esac
 }
 mkdir -p "$DEST"
-for m in "${@:-rvm_resnet50_fp32.onnx rvm_mobilenetv3_fp32.onnx onnx_mobilenetv2_hd.onnx}"; do
+for m in "${@:-rvm_resnet50_fp32.onnx rvm_mobilenetv3_fp32.onnx bgmv2_mobilenetv2_hd_base.onnx bgmv2_mobilenetv2_hd_refine.onnx}"; do
   for f in $m; do
     [ -f "$DEST/$f" ] && { echo "already there: $f"; continue; }
     echo "==> $f"

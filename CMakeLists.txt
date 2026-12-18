@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 set(CMAKE_OSX_ARCHITECTURES arm64 CACHE STRING "" FORCE)
 set(CMAKE_OSX_DEPLOYMENT_TARGET 14.0 CACHE STRING "" FORCE)
 
-project(obs-mac-matting VERSION 0.1.0 LANGUAGES CXX)
+project(obs-mac-matting VERSION 0.2.0 LANGUAGES CXX)
 
 if(NOT APPLE)
   message(FATAL_ERROR "obs-mac-matting is macOS-only. On Linux use https://github.com/ale200x/obs-ai-matting")
